@@ -149,9 +149,9 @@ function shouldExit(state: BarsState, t: number, symbol: string, held: { qty: bi
   
   // Trailing stop
   if (s.entryPrice !== null) {
-    const profitPct = (value / held.qty - s.entryPrice) / s.entryPrice;
+    const currentPrice = Number(value) / Number(held.qty);
+    const profitPct = (currentPrice - s.entryPrice) / s.entryPrice;
     if (profitPct >= TRAIL_ACTIVATION) {
-      const currentPrice = value / held.qty;
       if (currentPrice > (s.peakPrice ?? currentPrice)) s.peakPrice = currentPrice;
       const trailPrice = (s.peakPrice ?? currentPrice) * (1 - TRAIL_DISTANCE);
       if (currentPrice <= trailPrice) return { exit: true, reason: 'trail' };
