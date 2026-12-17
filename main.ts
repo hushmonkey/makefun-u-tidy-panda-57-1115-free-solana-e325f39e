@@ -1,186 +1,257 @@
-// Enhanced EMA crossover with RSI filter and volatility-adjusted sizing
-// Based on ema-cross baseline, adding RSI mean-reversion entries and Kelly-like sizing
+// Hybrid MACD-RSI-Bollinger strategy
+// Combines MACD trend filter (MACD-CCI style) with RSI mean reversion (RSI-Bollinger style)
+// Optimized for fewer, higher-quality trades with age-based ROI and trailing stops
 
 import { BPS, runBars, type Bar, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
-const FAST_BARS = 8;
-const SLOW_BARS = 21;
+const MACD_FAST = 12;
+const MACD_SLOW = 26;
+const MACD_SIGNAL = 9;
 const RSI_BARS = 14;
-const RSI_OVERSOLD = 35;
-const RSI_OVERBOUGHT = 65;
-const ROI = [3n, 2n] as const;  // 50% profit target
-const STOP = [4n, 5n] as const; // -20% stop loss
+const BAND_BARS = 20;
+const BAND_SIGMAS = 2;
+const RSI_ENTRY = 35;       // RSI oversold threshold (less aggressive than 30)
+const RSI_EXIT = 65;        // RSI overbought exit
+const CCI_SCALE = 0.015;    // For CCI calculation
 const MAX_SLIPPAGE_BPS = 100;
-const VOL_LOOKBACK = 24;
-const TARGET_VOL = 0.02; // 2% daily target
+const MINUTE_MS = 60_000;
 
-interface Ema {
-  span: number;
+// ROI by age (minutes since entry): [age_min, numerator, denominator]
+// Quick profits: 3% at 0min, 2% at 20min, 1.5% at 60min
+const ROI_BY_AGE = [
+  [60, 1015n, 1000n],
+  [20, 1020n, 1000n],
+  [0, 1030n, 1000n],
+] as const;
+
+// Stop loss: -20% (tighter than MACD-CCI's -30%)
+const STOP = [4n, 5n] as const;
+
+// Trailing stop activation: start trailing after 1.5% profit
+const TRAIL_ACTIVATION = 0.015;
+const TRAIL_DISTANCE = 0.01; // 1% trailing distance
+
+interface MacdState {
   warm: number[];
-  value: number | null;
+  fast: number | null;
+  slow: number | null;
+  macds: number[];
+  signal: number | null;
 }
 
 interface RsiState {
-  gains: number[];
-  losses: number[];
-  value: number | null;
+  last: number | null;
+  first: number[];
+  gain: number | null;
+  loss: number | null;
 }
 
-interface VolState {
-  returns: number[];
-  value: number | null;
+interface BandState {
+  typical: number[];
 }
 
 interface Series {
-  fast: Ema;
-  slow: Ema;
+  macd: MacdState;
   rsi: RsiState;
-  vol: VolState;
-  gap: number | null;
-  now: number | null;
-  down: boolean;
+  band: BandState;
+  entryPrice: number | null;
+  peakPrice: number | null;
+  entryTime: number | null;
 }
 
 const series = new Map<string, Series>();
 
-function step(e: Ema, close: number): void {
-  if (e.value !== null) {
-    e.value += (2 / (e.span + 1)) * (close - e.value);
-    return;
+const mean = (xs: readonly number[]) => xs.reduce((a, x) => a + x, 0) / xs.length;
+const ema = (last: number, x: number, bars: number) => (x - last) * (2 / (bars + 1)) + last;
+
+function updateMacd(s: MacdState, close: number): number | null {
+  if (s.slow === null || s.fast === null) {
+    s.warm.push(close);
+    if (s.warm.length === MACD_SLOW) {
+      s.slow = mean(s.warm);
+      s.fast = mean(s.warm.slice(MACD_SLOW - MACD_FAST));
+    }
+    return null;
   }
-  e.warm.push(close);
-  if (e.warm.length === e.span) e.value = e.warm.reduce((a, x) => a + x, 0) / e.span;
+  s.fast = ema(s.fast, close, MACD_FAST);
+  s.slow = ema(s.slow, close, MACD_SLOW);
+  const macd = s.fast - s.slow;
+  if (s.signal !== null) {
+    s.signal = ema(s.signal, macd, MACD_SIGNAL);
+  } else {
+    s.macds.push(macd);
+    if (s.macds.length === MACD_SIGNAL) s.signal = mean(s.macds);
+  }
+  return macd;
 }
 
-function updateRsi(s: RsiState, close: number, prevClose: number | null): void {
-  if (prevClose !== null) {
-    const change = close - prevClose;
-    s.gains.push(change > 0 ? change : 0);
-    s.losses.push(change < 0 ? -change : 0);
-    if (s.gains.length > RSI_BARS) {
-      s.gains.shift();
-      s.losses.shift();
-    }
-    if (s.gains.length === RSI_BARS) {
-      const avgGain = s.gains.reduce((a, b) => a + b, 0) / RSI_BARS;
-      const avgLoss = s.losses.reduce((a, b) => a + b, 0) / RSI_BARS;
-      s.value = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
-    }
-  }
-}
-
-function updateVol(s: VolState, close: number, prevClose: number | null): void {
-  if (prevClose !== null && prevClose > 0) {
-    const ret = (close - prevClose) / prevClose;
-    s.returns.push(ret);
-    if (s.returns.length > VOL_LOOKBACK) s.returns.shift();
-    if (s.returns.length === VOL_LOOKBACK) {
-      const mean = s.returns.reduce((a, b) => a + b, 0) / VOL_LOOKBACK;
-      const variance = s.returns.reduce((a, b) => a + (b - mean) ** 2, 0) / VOL_LOOKBACK;
-      s.value = Math.sqrt(variance);
+function updateRsi(s: RsiState, close: number): number | null {
+  if (s.last !== null) {
+    const change = close - s.last;
+    const up = change > 0 ? change : 0;
+    const down = change < 0 ? -change : 0;
+    if (s.gain === null || s.loss === null) {
+      s.first.push(change);
+      if (s.first.length === RSI_BARS) {
+        s.gain = s.first.reduce((a, x) => a + (x > 0 ? x : 0), 0) / RSI_BARS;
+        s.loss = s.first.reduce((a, x) => a + (x < 0 ? -x : 0), 0) / RSI_BARS;
+      }
+    } else {
+      s.gain = (s.gain * (RSI_BARS - 1) + up) / RSI_BARS;
+      s.loss = (s.loss * (RSI_BARS - 1) + down) / RSI_BARS;
     }
   }
+  s.last = close;
+  if (s.gain === null || s.loss === null) return null;
+  const moved = s.gain + s.loss;
+  return moved === 0 ? 50 : (100 * s.gain) / moved;
 }
 
-function push(bar: Bar): Series {
+function updateBand(s: BandState, bar: Bar): { lower: number | null; typical: number } {
+  const typical = (Number(bar.h) + Number(bar.l) + Number(bar.c)) / 3;
+  s.typical.push(typical);
+  if (s.typical.length > BAND_BARS) s.typical.shift();
+  if (s.typical.length < BAND_BARS) return { lower: null, typical };
+  const m = mean(s.typical);
+  const variance = s.typical.reduce((a, x) => a + (x - m) * (x - m), 0) / BAND_BARS;
+  const lower = m - BAND_SIGMAS * Math.sqrt(variance);
+  return { lower, typical };
+}
+
+function updateCci(s: BandState, typical: number): number {
+  if (s.typical.length < BAND_BARS) return 0;
+  const m = mean(s.typical);
+  const spread = s.typical.reduce((a, x) => a + (x < m ? m - x : x - m), 0);
+  const dev = typical - m;
+  return dev === 0 || spread === 0 ? 0 : dev / (CCI_SCALE * (spread / BAND_BARS));
+}
+
+function calcRoi(ageMs: number): [bigint, bigint] {
+  for (const [minutes, num, den] of ROI_BY_AGE) {
+    if (ageMs >= minutes * MINUTE_MS) return [num, den];
+  }
+  return ROI_BY_AGE[ROI_BY_AGE.length - 1];
+}
+
+function shouldExit(state: BarsState, t: number, symbol: string, held: { qty: bigint; cost: bigint }, s: Series, rsi: number | null): { exit: boolean; reason: string } {
+  const value = state.value(symbol, held.qty);
+  const age = t - (s.entryTime ?? t);
+  
+  // RSI overbought exit
+  if (rsi !== null && rsi > RSI_EXIT) return { exit: true, reason: 'rsi_overbought' };
+  
+  // ROI by age
+  const [num, den] = calcRoi(age);
+  if (value * den >= held.cost * num) return { exit: true, reason: 'roi' };
+  
+  // Stop loss
+  if (value * STOP[1] <= held.cost * STOP[0]) return { exit: true, reason: 'stop' };
+  
+  // Trailing stop
+  if (s.entryPrice !== null) {
+    const profitPct = (value / held.qty - s.entryPrice) / s.entryPrice;
+    if (profitPct >= TRAIL_ACTIVATION) {
+      const currentPrice = value / held.qty;
+      if (currentPrice > (s.peakPrice ?? currentPrice)) s.peakPrice = currentPrice;
+      const trailPrice = (s.peakPrice ?? currentPrice) * (1 - TRAIL_DISTANCE);
+      if (currentPrice <= trailPrice) return { exit: true, reason: 'trail' };
+    }
+  }
+  
+  return { exit: false, reason: '' };
+}
+
+function push(bar: Bar, t: number): { macd: number | null; signal: number | null; rsi: number | null; lower: number | null; cci: number; typical: number } {
   let s = series.get(bar.symbol);
   if (s === undefined) {
-    s = {
-      fast: { span: FAST_BARS, warm: [], value: null },
-      slow: { span: SLOW_BARS, warm: [], value: null },
-      rsi: { gains: [], losses: [], value: null },
-      vol: { returns: [], value: null },
-      gap: null,
-      now: null,
-      down: false,
-    };
+    s = { macd: { warm: [], fast: null, slow: null, macds: [], signal: null }, rsi: { last: null, first: [], gain: null, loss: null }, band: { typical: [] }, entryPrice: null, peakPrice: null, entryTime: null };
     series.set(bar.symbol, s);
   }
+  
   const c = Number(bar.c);
-  const prevFast = s.fast.value;
-  step(s.fast, c);
-  step(s.slow, c);
-  updateRsi(s.rsi, c, prevFast);
-  updateVol(s.vol, c, prevFast);
-  s.gap = s.now;
-  s.now = s.fast.value !== null && s.slow.value !== null ? s.fast.value - s.slow.value : null;
-  if (s.now === null || s.now >= 0) s.down = false;
-  return s;
-}
-
-function calcVolAdj(base: bigint, vol: number | null): bigint {
-  if (vol === null || vol <= 0) return base;
-  const adj = TARGET_VOL / (vol * Math.sqrt(24));
-  const factor = Math.max(0.3, Math.min(1.5, adj));
-  return (base * BigInt(Math.floor(factor * 10000))) / 10000n;
-}
-
-function exits(state: BarsState, symbol: string, held: { qty: bigint; cost: bigint }, signal: boolean): boolean {
-  if (signal) return true;
-  const value = state.value(symbol, held.qty);
-  return value * ROI[1] >= held.cost * ROI[0] || value * STOP[1] <= held.cost * STOP[0];
+  const macd = updateMacd(s.macd, c);
+  const rsi = updateRsi(s.rsi, c);
+  const { lower, typical } = updateBand(s.band, bar);
+  const cci = updateCci(s.band, typical);
+  
+  return { macd, signal: s.macd.signal, rsi, lower, cci, typical };
 }
 
 async function run() {
   await runBars({
     onBatch(state, batch) {
-      const crossUp = new Set<string>();
-      const crossDown = new Set<string>();
-      const rsiOversold = new Set<string>();
-      const fresh = new Set<string>();
-
-      for (const bar of batch.bars) {
-        const s = push(bar);
-        fresh.add(bar.symbol);
-        if (s.gap === null || s.now === null) continue;
-        if (s.now > 0 && s.gap <= 0) crossUp.add(bar.symbol);
-        if (s.now < 0 && s.gap >= 0) {
-          crossDown.add(bar.symbol);
-          s.down = true;
-        }
-        if (s.rsi.value !== null && s.rsi.value <= RSI_OVERSOLD) rsiOversold.add(bar.symbol);
-      }
-
-      if (state.warmingUp) return [];
-
       const { caps, fees } = state.hello;
+      const signals = new Map<string, { macd: number | null; signal: number | null; rsi: number | null; lower: number | null; cci: number; entrySignal: boolean; exitSignal: boolean }>();
+      
+      for (const bar of batch.bars) {
+        const sig = push(bar, batch.t);
+        const macdAbove = sig.macd !== null && sig.signal !== null && sig.macd > sig.signal;
+        const cciOversold = sig.cci <= -50; // Slightly less aggressive than MACD-CCI's -48
+        const rsiOversold = sig.rsi !== null && sig.rsi <= RSI_ENTRY;
+        const priceBelowBand = sig.lower !== null && Number(bar.c) < sig.lower;
+        
+        // Entry: MACD bullish AND (CCI oversold OR RSI oversold with price below band)
+        const entrySignal = macdAbove && (cciOversold || (rsiOversold && priceBelowBand));
+        // Exit: MACD bearish OR RSI overbought (handled in shouldExit)
+        const exitSignal = sig.macd !== null && sig.signal !== null && sig.macd < sig.signal;
+        
+        signals.set(bar.symbol, { ...sig, entrySignal, exitSignal });
+      }
+      
+      if (state.warmingUp) return [];
+      
       const sells: SellInput[] = [];
       const entries: string[] = [];
-
+      
       for (const { symbol } of state.hello.symbols) {
-        if (!fresh.has(symbol)) continue;
+        const sig = signals.get(symbol);
+        if (!sig) continue;
+        
         const s = series.get(symbol)!;
         const held = state.positions.get(symbol);
         
         if (held !== undefined) {
-          if (exits(state, symbol, held, s.down)) sells.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        } else {
-          // Entry: EMA cross up OR RSI oversold with EMA bullish (fast > slow)
-          const bullish = s.fast.value !== null && s.slow.value !== null && s.fast.value > s.slow.value;
-          if (crossUp.has(symbol) || (rsiOversold.has(symbol) && bullish)) {
-            entries.push(symbol);
+          const { exit } = shouldExit(state, batch.t, symbol, held, s, sig.rsi);
+          if (exit || sig.exitSignal) {
+            sells.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+            s.entryPrice = null;
+            s.peakPrice = null;
+            s.entryTime = null;
           }
+        } else if (sig.entrySignal) {
+          entries.push(symbol);
         }
       }
-
+      
       const orders: (SellInput | BuyInput)[] = sells.slice(0, caps.max_orders_per_bar);
       const slots = Math.min(state.hello.symbols.length, caps.max_open_positions);
       const stake = state.equity / BigInt(slots);
       const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
       let room = slots - state.positions.size;
       let cash = state.cash;
-
+      
       for (const symbol of entries) {
         if (room <= 0 || orders.length >= caps.max_orders_per_bar) break;
-        const s = series.get(symbol)!;
-        let slice = calcVolAdj(stake < byWeight ? stake : byWeight, s.vol.value);
+        let slice = stake < byWeight ? stake : byWeight;
         if (cash < slice) slice = cash;
         if (slice === 0n || slice < BigInt(fees.min_notional_quote_units)) break;
         orders.push({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS });
         cash -= slice;
         room--;
       }
-
+      
+      // Track entry prices for trailing stops
+      for (const f of batch.fills) {
+        if (f.side === 'buy' && f.status === 'filled') {
+          const s = series.get(f.symbol);
+          if (s) {
+            s.entryPrice = Number(f.fill_notional) / Number(f.fill_qty);
+            s.peakPrice = s.entryPrice;
+            s.entryTime = batch.t;
+          }
+        }
+      }
+      
       return orders;
     },
   });
